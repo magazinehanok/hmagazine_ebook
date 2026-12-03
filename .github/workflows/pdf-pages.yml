@@ -1,0 +1,158 @@
+name: PDF to page images
+
+# PDF를 올리거나 덮어쓰면 쪽별 WebP 이미지를 pages/<파일이름>/ 에 자동으로 만들어요.
+# 웹 뷰어(Framer EbookFlipbook)는 이 이미지를 먼저 쓰고, 없으면 PDF를 직접 열어요.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**.pdf"
+      - ".github/workflows/pdf-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pdf-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install pypdfium2 pillow
+
+      - name: Convert PDFs to images
+        env:
+          PAGE_WIDTH: "1200"
+          WEBP_QUALITY: "80"
+        run: |
+          python - <<'PY'
+          """PDF를 쪽별 WebP 이미지로 바꿔 pages/<이름>/ 에 저장한다.
+
+          - 가로로 긴 페이지(펼침면)는 왼쪽/오른쪽 두 장으로 나눈다.
+          - PDF 내용이 바뀌지 않았으면 다시 만들지 않는다(manifest.json의 source 해시 비교).
+          - PDF가 지워지면 그 이미지 폴더도 지운다.
+          """
+          import glob
+          import hashlib
+          import json
+          import os
+          import shutil
+
+          import pypdfium2 as pdfium
+          from PIL import Image
+
+          WIDTH = int(os.environ.get("PAGE_WIDTH", "1400"))  # 한 쪽 이미지 너비(px)
+          QUALITY = int(os.environ.get("WEBP_QUALITY", "80"))
+          VERSION = 1
+
+
+          def sha256(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+
+          def out_dir_for(pdf):
+              d, base = os.path.split(pdf)
+              name = os.path.splitext(base)[0]
+              return os.path.join(d, "pages", name)
+
+
+          def convert(pdf, out, digest):
+              tmp = out + ".tmp"
+              shutil.rmtree(tmp, ignore_errors=True)
+              os.makedirs(tmp)
+              doc = pdfium.PdfDocument(pdf)
+              files = []
+              first_size = None
+              for i in range(len(doc)):
+                  page = doc[i]
+                  w, h = page.get_size()
+                  spread = w > h * 1.2
+                  page_w = w / 2 if spread else w
+                  scale = WIDTH / page_w
+                  img = page.render(scale=scale).to_pil().convert("RGB")
+                  parts = [img]
+                  if spread:
+                      half = img.width // 2
+                      parts = [img.crop((0, 0, half, img.height)), img.crop((half, 0, img.width, img.height))]
+                  for part in parts:
+                      name = "%03d.webp" % (len(files) + 1)
+                      part.save(os.path.join(tmp, name), "WEBP", quality=QUALITY, method=6)
+                      files.append(name)
+                      if first_size is None:
+                          first_size = part.size
+                  page.close()
+              doc.close()
+              manifest = {
+                  "v": VERSION,
+                  "source": digest,
+                  "count": len(files),
+                  "width": first_size[0],
+                  "height": first_size[1],
+                  "pages": files,
+              }
+              with open(os.path.join(tmp, "manifest.json"), "w") as f:
+                  json.dump(manifest, f)
+              shutil.rmtree(out, ignore_errors=True)
+              os.makedirs(os.path.dirname(out), exist_ok=True)
+              os.rename(tmp, out)
+              print("converted %s -> %s (%d pages)" % (pdf, out, len(files)))
+
+
+          def main():
+              pdfs = [
+                  p
+                  for p in glob.glob("**/*.pdf", recursive=True)
+                  if not p.startswith(".") and "/pages/" not in "/" + p
+              ]
+              keep = set()
+              for pdf in sorted(pdfs):
+                  out = out_dir_for(pdf)
+                  keep.add(os.path.normpath(out))
+                  digest = sha256(pdf)
+                  mf = os.path.join(out, "manifest.json")
+                  try:
+                      with open(mf) as f:
+                          old = json.load(f)
+                      if old.get("source") == digest and old.get("v") == VERSION:
+                          print("up to date: %s" % pdf)
+                          continue
+                  except Exception:
+                      pass
+                  convert(pdf, out, digest)
+
+              # PDF가 없어진 이미지 폴더 정리
+              for mf in glob.glob("**/pages/*/manifest.json", recursive=True):
+                  d = os.path.normpath(os.path.dirname(mf))
+                  if d not in keep:
+                      shutil.rmtree(d)
+                      print("removed %s" % d)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Commit images
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898699+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "Update page images"
+          git pull --rebase
+          git push
